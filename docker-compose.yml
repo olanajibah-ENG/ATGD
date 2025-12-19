@@ -1,0 +1,170 @@
+services:
+  db:
+    image: mysql:8.0
+    container_name: upm_mysql_db
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-upm_mysql_db}
+      MYSQL_USER: ${MYSQL_USER:-admin3}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-admin3}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+    ports:
+      - "${MYSQL_PORT:-3307}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-rootpassword}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - upm_network
+
+  web:
+    build: ./UPM_Project
+    container_name: upm_django_app
+    restart: unless-stopped
+    command: /bin/bash /app/entrypoint.sh
+    volumes:
+      - ./UPM_Project:/app
+    ports:
+      - "${DJANGO_PORT:-8001}:8000"
+    env_file:
+      - .env
+    environment:
+      - DB_HOST=db
+      - DB_NAME=${MYSQL_DATABASE:-upm_mysql_db}
+      - DB_USER=${MYSQL_USER:-admin3}
+      - DB_PASSWORD=${MYSQL_PASSWORD:-admin3}
+      - DB_PORT=3306
+      - SECRET_KEY=${DJANGO_SECRET_KEY}
+      - DEBUG=${DJANGO_DEBUG}
+      - ALLOWED_HOSTS=${DJANGO_ALLOWED_HOSTS}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - upm_network
+    healthcheck: # <<< أضف هذا الجزء
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8000"]      
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s 
+
+ # خدمة MongoDB لميكروسيرفس تحليل الكود (Ai_project)
+  mongodb:
+    image: mongo:latest
+    container_name: ai_mongodb
+    restart: unless-stopped
+    ports:
+      - "27017:27017" # المنفذ الافتراضي لـ MongoDB
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - upm_network # في نفس الشبكة لتسهيل التواصل
+    healthcheck: # <<< أضف هذا الجزء
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ping: 1}).ok"] # Command using mongosh   
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s # امنح Django بعض الوقت للبدء قبل بدء الفحوصات
+
+  # خدمة الويب لميكروسيرفس تحليل الكود (Ai_project)
+  ai_web:
+    build: ./Ai_project
+    container_name: ai_django_app
+    restart: unless-stopped
+    command: python manage.py runserver 0.0.0.0:8000
+    volumes:
+      - ./Ai_project:/app
+    ports:
+      - "${AI_DJANGO_PORT:-8002}:8000" # منفذ جديد 8002 على المضيف
+    env_file:
+      - .env
+    environment:
+      - MONGO_HOST=mongodb # اسم خدمة MongoDB في Docker Compose
+      - MONGO_PORT=27017
+      - MONGO_DB_NAME=${MONGO_DB_NAME:-ai_mongodb_db}
+      - SECRET_KEY=${AI_DJANGO_SECRET_KEY}
+      - DEBUG=${AI_DJANGO_DEBUG}
+      - ALLOWED_HOSTS=${AI_DJANGO_ALLOWED_HOSTS}
+      # لإعداد Celery (المعالج الخلفي)
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+    depends_on:
+      mongodb:
+        condition: service_healthy  # يمكن أن يكون service_healthy إذا أضفت healthcheck لـ MongoDB
+      redis:
+        condition: service_started
+    networks:
+      - upm_network
+
+    healthcheck: # <<< أضف هذا الجزء
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8000"]     
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s # امنح Django بعض الوقت للبدء قبل بدء الفحوصات
+
+  # خدمة Redis لـ Celery (معالج المهام الخلفية)
+  redis:
+    image: redis:latest
+    container_name: ai_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    networks:
+      - upm_network
+
+  # خدمة Celery Worker لميكروسيرفس تحليل الكود
+  celery_worker:
+    build: ./Ai_project
+    container_name: ai_celery_worker
+    restart: unless-stopped
+    command: /bin/sh -c "celery -A Ai_project.celery_app worker -l DEBUG"
+    volumes:
+      - ./Ai_project:/app
+    env_file:
+      - .env
+    environment:
+      - MONGO_HOST=mongodb
+      - MONGO_PORT=27017
+      - MONGO_DB_NAME=${MONGO_DB_NAME:-ai_mongodb_db}
+      - SECRET_KEY=${AI_DJANGO_SECRET_KEY}
+      - DEBUG=${AI_DJANGO_DEBUG}
+      - ALLOWED_HOSTS=${AI_DJANGO_ALLOWED_HOSTS}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+    depends_on:
+      ai_web:
+        condition: service_started
+      redis:
+        condition: service_started
+    networks:
+      - upm_network
+
+
+  api_gateway:
+      image: nginx:latest
+      container_name: upm_api_gateway
+      restart: unless-stopped
+      volumes:
+        - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro # ملف إعداد Nginx
+      ports:
+        - "80:80" # منفذ 80 على المضيف يذهب للـ Gateway
+      depends_on:
+        web:
+          condition: service_healthy
+        ai_web:
+          condition: service_healthy
+      networks:
+        - upm_network 
+    
+volumes:
+  mysql_data:
+  mongodb_data:
+
+networks:
+  upm_network:
+    driver: bridge        
