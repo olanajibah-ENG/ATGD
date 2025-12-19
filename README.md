@@ -170,3 +170,6 @@ Ai_project/
 - افتح Issue في GitHub
 - راجع التوثيق في `docs/`
 - تحقق من الـ logs في `logs/`
+=======
+# ATGD
+
